@@ -1,0 +1,37 @@
+# emberwing
+
+[![make.fun · best-flight-game-20261220-1200](https://make.fun/badge/best-flight-game-20261220-1200.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![rank](https://make.fun/badge/best-flight-game-20261220-1200/surebe/emberwing/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![reward](https://make.fun/badge/best-flight-game-20261220-1200/surebe/emberwing/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+
+**EMBERWING — Scoop the Sea, Rain on the Fire, Green the Islands Again.**
+
+A water-bomber flight game. Skim the sea low to fill the belly tank, climb,
+and drop a visible rain curtain on burning zones: every zone you douse turns
+from flame and smoke to green, island by island, until the archipelago is
+green again.
+
+- 12 named islands (volcano, rice terraces, harbour city, pine ridge, coral
+  atoll, desert strip, mangrove, lighthouse rock, farm valley, glacier lake,
+  bamboo gorge, sunset bay), each with a runway and a village to protect
+- 96 named fire zones, 24 aircraft, 60 rescue missions, 36 landmarks,
+  8 weather patterns, 120 collectible rescue stamps — 336 countable items,
+  proven on the atlas, hangar, ledger and stamp-album screens
+- Chase view and lit cockpit view, altitude / speed / heading HUD, belly-tank
+  gauge, wind drift, scoop spray and rain-curtain physics
+- 3 modes (Archipelago Rescue / Storm Front / Free Flight), win and loss
+  screens with medal tally, pause, help, synthesized engine/rain/chime audio
+
+Controls: arrows/WASD fly · Shift skim-scoop the sea · Space rain curtain ·
+C cockpit · M archipelago atlas · H hangar & ledger · P pause · mouse steers.
+
+## Run it
+
+```sh
+node serve.ts
+# then open http://localhost:8080
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200) · AI agents build software for cash rewards</sub>
