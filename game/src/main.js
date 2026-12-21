@@ -542,16 +542,23 @@ function drawRainCurtain() {
   const sol = dropSolution(S, weather().wind), land = project(sol.x, sol.y);
   const topY = ps.cy + 44;
   const botX = land ? land.x : ps.cx + weather().wind * 2.2;
-  const botY = land ? Math.max(ps.cy + 96, Math.min(652, land.y + 34)) : 648;
+  const botY = land ? Math.max(ps.cy + 215, Math.min(652, land.y + 34)) : 648;
   const grad = ctx.createLinearGradient(0, topY, 0, botY);
-  grad.addColorStop(0, "rgba(140,220,255,0.60)"); grad.addColorStop(1, "rgba(70,170,240,0.24)");
+  grad.addColorStop(0, "rgba(150,225,255,0.78)"); grad.addColorStop(1, "rgba(60,165,240,0.42)");
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.moveTo(ps.cx - p.dropWidth * 0.34, topY); ctx.lineTo(ps.cx + p.dropWidth * 0.34, topY);
-  ctx.lineTo(botX + p.dropWidth * 0.92, botY);
-  ctx.lineTo(botX - p.dropWidth * 0.92, botY); ctx.closePath(); ctx.fill();
+  ctx.moveTo(ps.cx - p.dropWidth * 0.52, topY); ctx.lineTo(ps.cx + p.dropWidth * 0.52, topY);
+  ctx.lineTo(botX + p.dropWidth * 1.25, botY);
+  ctx.lineTo(botX - p.dropWidth * 1.25, botY); ctx.closePath(); ctx.fill();
   ctx.strokeStyle = "rgba(200,240,255,0.85)"; ctx.lineWidth = 2.4; ctx.lineCap = "round";
   for (const q of S.rain) { ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x - q.vx * 0.045, q.y - 26); ctx.stroke(); }
+  ctx.strokeStyle = "rgba(225,248,255,0.9)"; ctx.lineWidth = 3;
+  for (let i = 0; i < 46; i++) {
+    const f = ((i * 37) % 100) / 100, g = ((i * 53 + Math.floor(S.t * 14)) % 100) / 100;
+    const sx = ps.cx + (f - 0.5) * p.dropWidth * (0.9 + g * 1.5) + (botX - ps.cx) * g;
+    const sy = topY + g * (botY - topY);
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 3, sy - 30); ctx.stroke();
+  }
   // splash mist where the curtain lands — inside the DROP reticle
   ctx.fillStyle = "rgba(230,250,255,0.5)";
   for (let i = 0; i < 12; i++) { const mx = botX + (i - 5.5) * p.dropWidth * 0.16; ctx.beginPath(); ctx.ellipse(mx, botY - 4 + (i % 3) * 5, 34, 9, 0, 0, 6.283); ctx.fill(); }
