@@ -1,5 +1,7 @@
 // EMBERWING world data: 12 islands, 96 named fire zones, 24 aircraft,
 // 60 rescue missions, 36 landmarks, 8 weather patterns, 120 rescue stamps.
+// Runways live in runways.js, drop maths in targeting.js, weight physics
+// in physics.js — one clear job per file.
 
 export const ISLANDS = [
   { name: "Mount Cinder", kind: "volcano", x: 0, y: -2100, rx: 620, ry: 470, hue: "#7a4a35", top: "#9c6a44", village: "Cinder Village" },
@@ -132,4 +134,4 @@ export const FAULTS = FAULT_DEFS.map(([name, lamp, effect, choices], i) => ({
 // on the atlas/hangar before launch) = 11,520 distinct sorties.
 export const SORTIES = MISSIONS.length * AIRCRAFT.length * WEATHER.length;
 
-export const COUNTS = { islands: 12, zones: 96, aircraft: 24, missions: 60, landmarks: 36, weather: 8, stamps: 120, faults: 36, sorties: SORTIES, total: 336 };
+export const COUNTS = { islands: 12, zones: 96, aircraft: 24, missions: 60, landmarks: 36, weather: 8, stamps: 120, faults: 36, runways: 12, sorties: SORTIES, total: 348 };

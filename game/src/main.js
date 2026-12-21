@@ -4,11 +4,17 @@
 // turns from flame and smoke to green, island by island, until the whole
 // archipelago is green again. 12 islands, 96 named fire zones, 24 aircraft,
 // 60 rescue missions, 36 landmarks, 8 weather patterns, 120 rescue stamps,
-// 36 in-flight faults with 3-way decision cards, and 11,520 sorties
-// (60 missions x 24 aircraft x 8 weathers). Tank weight is real physics:
-// a full belly tank raises stall speed, kills climb and widens turns.
+// 36 in-flight faults with 3-way decision cards, 12 island runways, and
+// 11,520 sorties (60 missions x 24 aircraft x 8 weathers). Tank weight is
+// real physics: a full belly tank raises stall speed, kills climb and
+// widens turns. Rain lands where dropSolution says (fall time, forward
+// throw, wind drift) — release early, watch the DROP reticle. Land low
+// and slow on a runway to refuel and repair every fault.
 import { ISLANDS, ZONES, AIRCRAFT, MISSIONS, LANDMARKS, WEATHER, STAMPS, MODES, COUNTS, FAULTS, SORTIES } from "./data.js";
 import { initAudio, setEngine, setRain, chime } from "./audio.js";
+import { dropSolution, releasePointFor, targetRingRadiusM } from "./targeting.js";
+import { RUNWAYS, runwayCorners, nearestRunway, landingCheck } from "./runways.js";
+import { flightPhysics, stallMarginKt, isNearStall } from "./physics.js";
 
 const W = 1280, H = 720;
 const canvas = document.getElementById("game");
@@ -38,6 +44,7 @@ const S = {
   rain: [], spray: [], smoke: [], sparks: [],
   mods: null, fault: null, faultAt: 22, faultsSeen: 0, decisions: 0,
   fuelKg: 0, sortie: 1, lastDecision: "", creepMul: 1, leak: 0,
+  landings: 0, landedKey: null, stallWarn: false,
 };
 function freshMods() {
   return { scoop: 1, drop: 1, turn: 1, speed: 1, climb: 1, score: 1, drain: 1,
@@ -45,16 +52,7 @@ function freshMods() {
 }
 S.mods = freshMods();
 // Live flight physics: gross weight drives stall, climb and turn.
-function phys() {
-  const p = plane(), m = S.mods;
-  const grossKg = p.emptyKg + S.tank * 1000;
-  const load = grossKg / p.emptyKg;
-  const stallKt = Math.round(p.stallKt * Math.sqrt(load)) + m.stall;
-  const climbMs = 13.5 * Math.pow(1 / load, 1.35) * m.climb;
-  const wingLoad = Math.round(grossKg / p.wingM2);
-  const turnDeg = Math.round(p.turn / load * m.turn);
-  return { grossKg, load, stallKt, climbMs, wingLoad, turnDeg };
-}
+function phys() { return flightPhysics(plane(), S.tank, S.mods); }
 function raiseFault(idx) {
   const f = FAULTS[idx % FAULTS.length];
   S.fault = f; S.faultsSeen++;
@@ -94,7 +92,7 @@ function resetRun(modeIdx, missionIdx) {
   S.timeLeft = m.minutes ? m.minutes * 60 : Infinity; S.village = 100;
   S.won = false; S.lost = false; S.drops = 0; S.scoops = 0; S.rain = []; S.spray = [];
   S.mods = freshMods(); S.fault = null; S.faultAt = 22; S.faultsSeen = 0; S.decisions = 0;
-  S.creepMul = 1; S.leak = 0; S.lastDecision = "";
+  S.creepMul = 1; S.leak = 0; S.lastDecision = ""; S.landings = 0; S.landedKey = null; S.stallWarn = false;
   S.fuelKg = plane().fuelKg;
   S.sortie = (S.mission * 24 + S.planeIdx) * 8 + S.weather + 1;
   S.screen = "flight";
@@ -140,12 +138,14 @@ function update(dt) {
   S.heading += turn * (ph.turnDeg * Math.PI / 180) * dt * (S.speed / 150);
   S.bank += ((turn * 0.85) - S.bank) * Math.min(1, dt * 5);
   const stall = S.speed < ph.stallKt;
+  S.stallWarn = isNearStall(S.speed, ph.stallKt);
   S.climbRate = climb * ph.climbMs * 3.4 - (stall ? 30 : 0);
   S.alt += S.climbRate * dt;
   S.alt = Math.max(4, Math.min(320, S.alt));
   const tankDrag = (S.tank / p.tank) * 34;
-  const targetSpeed = Math.min(70 + S.throttle * 190 - Math.max(0, climb) * 22 - tankDrag - (S.scooping ? 26 : 0),
+  let targetSpeed = Math.min(70 + S.throttle * 190 - Math.max(0, climb) * 22 - tankDrag - (S.scooping ? 26 : 0),
     300 + S.mods.speedCap) * S.mods.speed;
+  if (S.fuelKg <= 0) targetSpeed = Math.min(targetSpeed, 98); // flameout: glide to a runway
   S.fuelKg = Math.max(0, S.fuelKg - dt * (6 + S.throttle * 14) * S.mods.fuel);
   if (S.leak) S.tank = Math.max(0, S.tank - S.leak * dt / 60);
   if (!S.fault && S.time >= S.faultAt && S.mode !== 2) raiseFault((S.faultsSeen * 7 + S.mission * 3 + S.planeIdx) % 36);
@@ -162,7 +162,7 @@ function update(dt) {
     const before = S.tank;
     S.tank = Math.min(p.tank + S.mods.tankCap, S.tank + p.scoop * S.mods.scoop * dt * 2.2);
     if (before === 0) S.scoops++;
-    for (let i = 0; i < 3; i++) S.spray.push({ x: W / 2 + (rnd() - 0.5) * 150, y: 612 + rnd() * 16, vx: (rnd() - 0.5) * 90, vy: -60 - rnd() * 110, life: 0.7 });
+    for (let i = 0; i < 3; i++) S.spray.push({ x: planeScreen().cx + (rnd() - 0.5) * 120, y: 612 + rnd() * 16, vx: (rnd() - 0.5) * 90, vy: -60 - rnd() * 110, life: 0.7 });
     if (S.tank >= p.tank && before < p.tank) say("Tank full — climb and rain on the fire! [Space]", `TANK FULL ${p.tank} t`);
   } else if (wantScoop && isl) say("Scoop over open sea, not land — find blue water and fly low.");
   else if (wantScoop && S.alt >= 26) say("Too high to scoop — descend below 26 m over the sea.");
@@ -173,13 +173,19 @@ function update(dt) {
   if (S.dropping) {
     if (!S.wasDropping) S.drops++;
     S.tank = Math.max(0, S.tank - dt * 16 * S.mods.drain);
-    const driftX = wind * 2.4;
-    for (let i = 0; i < 7; i++) S.rain.push({ x: W / 2 + (rnd() - 0.5) * p.dropWidth * 1.7, y: 512 - S.alt * 0.55, vy: 330 + rnd() * 160, vx: driftX + (rnd() - 0.5) * 26, life: 1.1 });
-    const gx = S.x + wind * 1.6, gy = S.y;
-    for (const z of ZONES) {
+    const driftX = wind * 2.4, ps = planeScreen();
+    for (let i = 0; i < 7; i++) S.rain.push({ x: ps.cx + (rnd() - 0.5) * p.dropWidth * 1.15, y: ps.cy + 46, vy: 330 + rnd() * 160, vx: driftX + (rnd() - 0.5) * 26, life: 1.1 });
+    const sol = dropSolution(S, wind), gx = sol.x, gy = sol.y; // rain lands ahead: throw + drift
+    for (const rwy of RUNWAYS) { // runway strips on the chart
+    const a = mapXY(rwy.cx - rwy.lengthM / 2, rwy.cy), b = mapXY(rwy.cx + rwy.lengthM / 2, rwy.cy);
+    ctx.strokeStyle = "#f5f7fa"; ctx.lineWidth = 4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.fillStyle = "#58d977"; ctx.beginPath(); ctx.arc(a.x, a.y, 3.4, 0, 6.283); ctx.fill();
+  }
+  for (const z of ZONES) {
       if (S.doused.has(z.id)) continue;
       const d = Math.hypot(z.x - gx, z.y - gy);
-      if (d < p.dropWidth + 46) {
+      if (d < targetRingRadiusM(p.dropWidth)) {
         const wet = (S.zoneWet.get(z.id) || 0) + dt * (1.7 - d / (p.dropWidth + 90)) * S.mods.drop;
         S.zoneWet.set(z.id, wet);
         if (wet > 0.55 + z.intensity * 0.16) douseZone(z);
@@ -189,6 +195,16 @@ function update(dt) {
   S.wasDropping = S.dropping;
   setRain(S.dropping); setEngine(S.throttle, true);
 
+  // Runway landing: low + slow + aligned over a strip = refuel + repair.
+  const land = landingCheck(S);
+  if (land.canLand && S.landedKey !== land.runway.id) {
+    S.landedKey = land.runway.id; S.landings++;
+    S.fuelKg = p.fuelKg; S.mods = freshMods(); S.leak = 0; S.score += 250;
+    say(`Landed ${land.runway.name}: fuel full ${p.fuelKg} kg, all faults repaired.`, `LANDED ${land.runway.name} ✓ FUEL+REPAIR`);
+    chime(true);
+  } else if (!land.overStrip) S.landedKey = null;
+  else if (land.tooFast && S.messageT <= 0) say(`Too fast to land on ${land.runway.name} — slow below 150 kt, under 32 m.`);
+  else if (S.fuelKg <= 0 && S.messageT <= 0) say(`Fuel empty — glide to ${land.runway.name}, ${land.distM} m: land low and slow to refuel.`);
   // Fire creeps toward villages while zones burn.
   const burning = 96 - S.doused.size;
   if (S.mode !== 2) S.village -= dt * burning * 0.0016 * S.creepMul;
@@ -225,8 +241,10 @@ function autopilot(dt, set) {
   else {
     S.botDropping = true;
     const z = nearestBurning(); if (!z) { set(0, 0); return; }
-    tx = z.x - weather().wind * 1.6; ty = z.y; tAlt = 82;
-    if (Math.hypot(z.x - S.x, z.y - S.y) < p.dropWidth + 30 && S.tank > 0) S.autoDrop = true;
+    const rel = releasePointFor(z, S, weather().wind);
+    tx = rel.x; ty = rel.y; tAlt = 82;
+    const sol = dropSolution(S, weather().wind);
+    if (Math.hypot(z.x - sol.x, z.y - sol.y) < targetRingRadiusM(p.dropWidth) && S.tank > 0) S.autoDrop = true;
     if (S.tank <= 1) S.botDropping = false;
   }
   let dh = Math.atan2(ty - S.y, tx - S.x) - S.heading;
@@ -331,13 +349,31 @@ function drawIslands(dusk) {
     }
     if (islandPath(isl, 0.62)) { ctx.fillStyle = "rgba(255,255,255,0.10)"; ctx.fill(); }
     drawIslandFeature(isl, c, dusk);
-    // runway strip
-    const r1 = project(isl.x - isl.rx * 0.42, isl.y + isl.ry * 0.55), r2 = project(isl.x + isl.rx * 0.42, isl.y + isl.ry * 0.55);
-    const r3 = project(isl.x + isl.rx * 0.42, isl.y + isl.ry * 0.66), r4 = project(isl.x - isl.rx * 0.42, isl.y + isl.ry * 0.66);
-    if (r1 && r2 && r3 && r4 && c.sc > 0.16) {
-      ctx.fillStyle = "#4a4f57"; ctx.beginPath(); ctx.moveTo(r1.x, r1.y); ctx.lineTo(r2.x, r2.y); ctx.lineTo(r3.x, r3.y); ctx.lineTo(r4.x, r4.y); ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = "#fff"; ctx.setLineDash([8, 7]); ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo((r1.x + r4.x) / 2, (r1.y + r4.y) / 2); ctx.lineTo((r2.x + r3.x) / 2, (r2.y + r3.y) / 2); ctx.stroke(); ctx.setLineDash([]);
+    // runway strip (runways.js): asphalt, centreline, threshold + edge
+    // lights, painted 09 / 27 numbers — land low+slow here to refuel.
+    const rwy = RUNWAYS[i], corners = runwayCorners(rwy).map((q) => project(q.x, q.y));
+    if (corners.every(Boolean) && c.sc > 0.14) {
+      ctx.fillStyle = "#3d434c"; ctx.beginPath();
+      corners.forEach((q, ci) => ci ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y));
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "#f5f7fa"; ctx.lineWidth = Math.max(1.5, 3 * c.sc); ctx.stroke();
+      const midL = project(rwy.cx - rwy.lengthM / 2, rwy.cy), midR = project(rwy.cx + rwy.lengthM / 2, rwy.cy);
+      ctx.strokeStyle = "#ffffff"; ctx.setLineDash([10, 8]); ctx.lineWidth = Math.max(2, 4 * c.sc);
+      ctx.beginPath(); ctx.moveTo(midL.x, midL.y); ctx.lineTo(midR.x, midR.y); ctx.stroke(); ctx.setLineDash([]);
+      for (let li = 0; li <= 8; li++) { // edge lights both sides
+        const lx = rwy.cx - rwy.lengthM / 2 + (li / 8) * rwy.lengthM;
+        for (const side of [-1, 1]) {
+          const q = project(lx, rwy.cy + side * rwy.widthM / 2); if (!q) continue;
+          ctx.fillStyle = li === 0 ? "#58d977" : li === 8 ? "#ff5a2e" : "#ffe9a3";
+          ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(2, 5.5 * q.sc), 0, 6.283); ctx.fill();
+        }
+      }
+      if (c.sc > 0.3) { // threshold numbers, readable on approach
+        const n09 = project(rwy.cx - rwy.lengthM / 2 + 52, rwy.cy);
+        const n27 = project(rwy.cx + rwy.lengthM / 2 - 52, rwy.cy);
+        if (n09) shadowText(rwy.westNumber, n09.x, n09.y, Math.max(13, 30 * n09.sc), "#ffffff", "center", 900);
+        if (n27) shadowText(rwy.eastNumber, n27.x, n27.y, Math.max(13, 30 * n27.sc), "#ffffff", "center", 900);
+      }
     }
     // village houses cluster
     if (c.sc > 0.2) {
@@ -437,11 +473,11 @@ function drawZones() {
     const q = project(lm.x, lm.y); if (!q || q.fwd < 40 || q.fwd > 1900 || q.sc < 0.34) continue;
     ctx.fillStyle = "rgba(8,28,42,0.78)"; rr(q.x - 8, q.y - 30 * q.sc - 11, 16, 16, 5); ctx.fill();
     text(lm.icon, q.x, q.y - 30 * q.sc - 3, 12, "#ffd166", "center", 800);
-    if (q.sc > 0.55) shadowText(lm.name, q.x, q.y - 30 * q.sc - 24, 13, "#ffffff", "center", 700);
+    if (q.sc > 0.68 && q.fwd < 1500 && q.x > 175 && q.x < W - 175) shadowText(lm.name, Math.max(110, Math.min(W - 110, q.x)), q.y - 30 * q.sc - 24, 13, "#ffffff", "center", 700);
   }
 }
 function drawPlane(cx, cy, scale, bank, p) {
-  ctx.save(); ctx.translate(cx, cy); ctx.rotate(bank * 0.38); ctx.scale(scale, scale);
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(bank * 0.55); ctx.scale(scale, scale);
   // shadow handled by caller; tail fin
   ctx.fillStyle = p.color;
   ctx.beginPath(); ctx.moveTo(-8, -118); ctx.lineTo(14, -168); ctx.lineTo(34, -112); ctx.lineTo(16, -84); ctx.closePath(); ctx.fill();
@@ -495,21 +531,76 @@ function drawPlane(cx, cy, scale, bank, p) {
   if (S.scooping) { ctx.strokeStyle = "#d7f3ff"; ctx.lineWidth = 6; ctx.beginPath(); ctx.moveTo(-20, 132); ctx.lineTo(-30, 178); ctx.moveTo(20, 132); ctx.lineTo(30, 178); ctx.stroke(); }
   ctx.restore();
 }
+// Chase-camera plane placement: smaller, lower, banked — the terrain,
+// target ring and runway ahead stay in frame instead of hiding behind it.
+function planeScreen() {
+  return { cx: W / 2 - S.bank * 90, cy: 520 - S.alt * 0.45, scale: 0.54 };
+}
 function drawRainCurtain() {
   if (!S.dropping && S.rain.length === 0) return;
-  const p = plane(), topY = 512 - S.alt * 0.55 + 96, botY = 648;
+  const p = plane(), ps = planeScreen();
+  const sol = dropSolution(S, weather().wind), land = project(sol.x, sol.y);
+  const topY = ps.cy + 44;
+  const botX = land ? land.x : ps.cx + weather().wind * 2.2;
+  const botY = land ? Math.max(ps.cy + 96, Math.min(652, land.y + 34)) : 648;
   const grad = ctx.createLinearGradient(0, topY, 0, botY);
-  grad.addColorStop(0, "rgba(140,220,255,0.55)"); grad.addColorStop(1, "rgba(70,170,240,0.22)");
+  grad.addColorStop(0, "rgba(140,220,255,0.60)"); grad.addColorStop(1, "rgba(70,170,240,0.24)");
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.moveTo(W / 2 - p.dropWidth * 0.42, topY); ctx.lineTo(W / 2 + p.dropWidth * 0.42, topY);
-  ctx.lineTo(W / 2 + p.dropWidth * 0.95 + weather().wind * 2.2, botY);
-  ctx.lineTo(W / 2 - p.dropWidth * 0.95 + weather().wind * 2.2, botY); ctx.closePath(); ctx.fill();
+  ctx.moveTo(ps.cx - p.dropWidth * 0.34, topY); ctx.lineTo(ps.cx + p.dropWidth * 0.34, topY);
+  ctx.lineTo(botX + p.dropWidth * 0.92, botY);
+  ctx.lineTo(botX - p.dropWidth * 0.92, botY); ctx.closePath(); ctx.fill();
   ctx.strokeStyle = "rgba(200,240,255,0.85)"; ctx.lineWidth = 2.4; ctx.lineCap = "round";
   for (const q of S.rain) { ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x - q.vx * 0.045, q.y - 26); ctx.stroke(); }
-  // splash mist where the curtain lands
+  // splash mist where the curtain lands — inside the DROP reticle
   ctx.fillStyle = "rgba(230,250,255,0.5)";
-  for (let i = 0; i < 12; i++) { const mx = W / 2 + (i - 5.5) * p.dropWidth * 0.16 + weather().wind * 2.2; ctx.beginPath(); ctx.ellipse(mx, botY - 4 + (i % 3) * 5, 34, 9, 0, 0, 6.283); ctx.fill(); }
+  for (let i = 0; i < 12; i++) { const mx = botX + (i - 5.5) * p.dropWidth * 0.16; ctx.beginPath(); ctx.ellipse(mx, botY - 4 + (i % 3) * 5, 34, 9, 0, 0, 6.283); ctx.fill(); }
+}
+// Targeting overlay: pulsing ring + brackets on the nearest burning zone,
+// dashed DROP reticle where the rain will land, runway tag ahead.
+function drawTargeting() {
+  const p = plane(), z = nearestBurning();
+  if (z) {
+    const q = project(z.x, z.y);
+    if (q && q.fwd > -40 && q.fwd < 3400) {
+      const dist = Math.round(Math.hypot(z.x - S.x, z.y - S.y));
+      const rx = Math.max(44, targetRingRadiusM(p.dropWidth) * q.sc * 0.92), ry = rx * 0.42;
+      const pulse = 1 + 0.07 * Math.sin(S.t * 5);
+      ctx.strokeStyle = "#ff7b33"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.ellipse(q.x, q.y, rx * pulse, ry * pulse, 0, 0, 6.283); ctx.stroke();
+      ctx.strokeStyle = "rgba(255,209,102,0.9)"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(q.x, q.y, rx * 0.72, ry * 0.72, 0, 0, 6.283); ctx.stroke();
+      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 4; ctx.lineCap = "round";
+      for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+        const bx = q.x + sx * (rx + 12), by = q.y + sy * (ry + 12);
+        ctx.beginPath(); ctx.moveTo(bx - sx * 24, by); ctx.lineTo(bx, by); ctx.lineTo(bx, by - sy * 18); ctx.stroke();
+      }
+      const label = `TARGET Z${z.id} · ${dist} m`;
+      panel(q.x - 104, q.y - ry - 52, 208, 34, "rgba(66,26,10,0.88)");
+      text(label, q.x, q.y - ry - 35, 18, "#ffd9c2", "center", 900);
+    }
+  }
+  // DROP reticle: predicted rain landing ellipse (throw + wind drift)
+  const sol = dropSolution(S, weather().wind), land = project(sol.x, sol.y);
+  if (land && S.tank > 0) {
+    const rx = Math.max(40, p.dropWidth * land.sc * 0.92), ry = rx * 0.34;
+    ctx.strokeStyle = "#35b6e8"; ctx.lineWidth = 3.5; ctx.setLineDash([12, 8]);
+    ctx.beginPath(); ctx.ellipse(land.x, land.y, rx, ry, 0, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
+    ctx.strokeStyle = "#c9f2ff"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(land.x - 16, land.y); ctx.lineTo(land.x + 16, land.y);
+    ctx.moveTo(land.x, land.y - 12); ctx.lineTo(land.x, land.y + 12); ctx.stroke();
+    const label = `DROP +${Math.round(sol.throwM)} m · fall ${sol.fallS.toFixed(1)} s · drift ${Math.round(sol.driftM)} m`;
+    panel(land.x - 168, land.y + ry + 8, 336, 32, "rgba(8,40,60,0.88)");
+    text(label, land.x, land.y + ry + 24, 16, "#9fe8ff", "center", 900);
+  }
+  // nearest runway tag when it is ahead of the nose
+  const near = nearestRunway(S.x, S.y), rq = project(near.runway.cx, near.runway.cy);
+  if (rq && rq.fwd > 120 && rq.fwd < 2600 && rq.sc > 0.3) {
+    const label = `${near.runway.name} ${near.distM}m · land = fuel+repair`;
+    const tagX = Math.max(176, Math.min(W - 176, rq.x - 252));
+    panel(tagX - 164, rq.y + 24, 328, 32, "rgba(8,28,42,0.85)");
+    text(label, tagX, rq.y + 40, 15, "#ffe9a3", "center", 800);
+  }
 }
 function gauge(cx, cy, r, label, value, frac, color) {
   ctx.fillStyle = "rgba(10,26,40,0.82)"; ctx.beginPath(); ctx.arc(cx, cy, r, 0, 6.283); ctx.fill();
@@ -598,7 +689,7 @@ function drawHUD(cockpit) {
   // top-left identity + objective
   panel(14, 12, 318, 86);
   text("EMBERWING", 28, 34, 24, "#ffd166", "left", 900);
-  text(`${MODES[S.mode].name} · ${weather().name} · wind ${weather().wind}kt`, 28, 58, 14, "#eaf6ff", "left", 700);
+  text(`${MODES[S.mode].name} · ${weather().name} ${weather().wind}kt`, 28, 58, 13.5, "#eaf6ff", "left", 700);
   text(`Mission ${S.mission + 1}/60 · ${p.name} · faults ${S.faultsSeen}/36`, 28, 80, 13, "#bfe3f5", "left", 600);
   // top-right score block
   panel(W - 332, 12, 318, 86);
@@ -617,7 +708,15 @@ function drawHUD(cockpit) {
   rr(W - 330, H - 78, 298, 22, 8); ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill();
   const frac = S.tank / p.tank;
   if (frac > 0) { rr(W - 330, H - 78, 298 * frac, 22, 8); ctx.fillStyle = "#35b6e8"; ctx.fill(); }
-  text((S.scooping ? "SCOOPING THE SEA…" : S.dropping ? "RAIN CURTAIN AWAY!" : S.tank <= 0 ? "Hold Shift low over sea to scoop" : "Space = drop rain · Shift = scoop") + ` · wind ${weather().wind}kt drift ${Math.round(weather().wind * 2.4)}m`, W - 330, H - 38, 13.5, S.dropping ? "#9fe8ff" : "#bfe3f5", "left", 700);
+  text((S.scooping ? "SCOOPING THE SEA…" : S.dropping ? "RAIN CURTAIN AWAY!" : S.tank <= 0 ? "Hold Shift low over sea to scoop" : "Space = drop rain · Shift = scoop") + ` · wind ${weather().wind}kt`, W - 330, H - 42, 13.5, S.dropping ? "#9fe8ff" : "#bfe3f5", "left", 700);
+  const solHud = dropSolution(S, weather().wind), rwyHud = nearestRunway(S.x, S.y);
+  text(`DROP +${Math.round(solHud.throwM)}m · ${solHud.fallS.toFixed(1)}s · drift ${Math.round(solHud.driftM)}m · ${rwyHud.runway.name} ${rwyHud.distM}m`, W - 330, H - 22, 11.5, "#ffe9a3", "left", 700);
+  }
+  // stall warning: flashes when speed closes on the (weight-driven) stall
+  if (S.stallWarn && S.screen === "flight" && Math.sin(S.t * 9) > -0.25) {
+    const ph2 = phys();
+    panel(W / 2 - 210, 196, 420, 42, "rgba(120,18,8,0.92)");
+    text(`⚠ STALL ${ph2.stallKt} kt · margin ${stallMarginKt(S.speed, ph2.stallKt)} kt — nose down / throttle up`, W / 2, 217, 16, "#ffe1d6", "center", 900);
   }
   // nearest-fire arrow
   const z = nearestBurning();
@@ -639,7 +738,7 @@ function drawHUD(cockpit) {
     drawIslandBoard(W - 266, 110, 252);
     drawPhysicsStrip(330, H - 96, 590);
     if (S.fault) drawDecisionCard(W / 2 - 310, 196, 620);
-    text("Arrows/WASD fly · Shift scoop · Space rain · 7/8/9 decide fault · C cockpit · M atlas · H hangar", W / 2, H - 14, 13, "rgba(255,255,255,0.85)", "center", 600);
+    text("Arrows/WASD fly · Shift scoop · Space rain · land slow on runway = fuel + repair · C cockpit · M atlas", W / 2, H - 14, 13, "rgba(255,255,255,0.85)", "center", 600);
   }
 }
 function drawFlight() {
@@ -652,16 +751,17 @@ function drawFlight() {
     for (let i = 0; i < 70; i++) { const rx = (i * 173 + S.t * 620) % W, ry = (i * 97 + S.t * 900) % H; ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx - 7, ry + 24); ctx.stroke(); }
   }
   if (S.cockpit) { drawCockpit(dusk); drawHUD(true); return; }
-  // plane shadow on sea/land below
-  const py = 512 - S.alt * 0.55;
+  // plane shadow on sea/land below, then the banked chase-view aircraft
+  const ps = planeScreen();
   ctx.fillStyle = "rgba(6,30,45,0.35)";
-  ctx.beginPath(); ctx.ellipse(W / 2 + 26, 640, 190 - S.alt * 0.22, 26, 0, 0, 6.283); ctx.fill();
-  drawPlane(W / 2, py, 0.8, S.bank, plane());
+  ctx.beginPath(); ctx.ellipse(ps.cx + 30, 644, 150 - S.alt * 0.18, 22, 0, 0, 6.283); ctx.fill();
+  drawPlane(ps.cx, ps.cy, ps.scale, S.bank, plane());
   drawRainCurtain();
+  drawTargeting();
   // scoop spray
   ctx.fillStyle = "rgba(230,250,255,0.9)";
   for (const q of S.spray) { ctx.beginPath(); ctx.arc(q.x, q.y, 3.4, 0, 6.283); ctx.fill(); }
-  if (S.scooping) shadowText("SCOOPING THE SEA — TANK FILLING", W / 2, 452, 20, "#c9f2ff", "center", 900);
+  if (S.scooping) shadowText("SCOOPING THE SEA — TANK FILLING", W / 2, ps.cy - 118, 20, "#c9f2ff", "center", 900);
   drawHUD();
 }
 function drawCockpit(dusk) {
@@ -677,11 +777,13 @@ function drawCockpit(dusk) {
   ctx.fillStyle = dg; ctx.beginPath(); ctx.moveTo(0, H); ctx.lineTo(0, 556); ctx.quadraticCurveTo(W / 2, 492, W, 556); ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
   ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(0, 556); ctx.quadraticCurveTo(W / 2, 492, W, 556); ctx.stroke();
   const p = plane();
-  gauge(300, 612, 56, "ALT m", String(Math.round(S.alt)), S.alt / 320, "#35b6e8");
-  gauge(440, 600, 56, "SPD kt", String(Math.round(S.speed)), S.speed / 280, "#ffd166");
-  gauge(580, 612, 56, "TANK t", String(Math.round(S.tank)), S.tank / p.tank, "#35b6e8");
-  gauge(720, 600, 56, "WIND kt", String(weather().wind), weather().wind / 40, "#ff9a8a");
-  gauge(860, 612, 56, "ZONES", `${S.doused.size}/96`, S.doused.size / 96, "#7ee2a0");
+  const hdgC = ((Math.atan2(Math.cos(S.heading), -Math.sin(S.heading)) * 180 / Math.PI) + 360) % 360;
+  gauge(262, 612, 52, "ALT m", String(Math.round(S.alt)), S.alt / 320, "#35b6e8");
+  gauge(382, 600, 52, "SPD kt", String(Math.round(S.speed)), S.speed / 280, "#ffd166");
+  gauge(502, 612, 52, "HDG°", String(Math.round(hdgC)).padStart(3, "0"), hdgC / 360, "#7ee2a0");
+  gauge(622, 600, 52, "TANK t", String(Math.round(S.tank)), S.tank / p.tank, "#35b6e8");
+  gauge(742, 612, 52, "WIND kt", String(weather().wind), weather().wind / 40, "#ff9a8a");
+  gauge(862, 600, 52, "ZONES", `${S.doused.size}/96`, S.doused.size / 96, "#7ee2a0");
   // artificial horizon
   ctx.save(); rr(952, 552, 150, 104, 14); ctx.clip();
   ctx.fillStyle = "#7ec8ee"; ctx.fillRect(952, 552, 150, 52 + S.bank * 26);
@@ -690,7 +792,7 @@ function drawCockpit(dusk) {
   ctx.restore(); rr(952, 552, 150, 104, 14); ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.lineWidth = 2; ctx.stroke();
   text("HORIZON", 1027, 672, 12, "#bfe3f5", "center", 800);
   // yoke (small, low, never covering gauges)
-  ctx.save(); ctx.translate(W / 2, 700); ctx.rotate(S.bank * 0.7);
+  ctx.save(); ctx.translate(W / 2, 714); ctx.rotate(S.bank * 0.7);
   ctx.strokeStyle = "#0c161f"; ctx.lineWidth = 15; ctx.lineCap = "round";
   ctx.beginPath(); ctx.arc(0, 26, 74, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke();
   ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.arc(0, 0, 13, 0, 6.283); ctx.fill(); ctx.restore();
@@ -720,16 +822,16 @@ function drawCockpit(dusk) {
     [`Fuel ${Math.round(S.fuelKg)} kg`, S.fuelKg > 900],
     [`Village ${Math.max(0, Math.round(S.village))}%`, S.village > 40],
     [`Zones ${S.doused.size}/96 · target ${MODES[S.mode].target}`, S.doused.size >= MODES[S.mode].target / 2],
-    [`Sortie ${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()}`, true],
+    [`${nearestRunway(S.x, S.y).runway.name} ${nearestRunway(S.x, S.y).distM}m fuel+repair`, S.fuelKg > 900],
   ];
   checks.forEach((c, i) => {
     text(c[1] ? "☑" : "☐", W - 284, 196 + i * 26, 15, c[1] ? "#58d977" : "#ffb59a", "left", 900);
-    text(c[0], W - 262, 196 + i * 26, 13.5, "#eaf6ff", "left", 700);
+    text(c[0], W - 262, 196 + i * 26, c[0].length > 27 ? 11.5 : 13.5, "#eaf6ff", "left", 700);
   });
   if (S.lastDecision) {
     text("LAST DECISION", W - 284, 452, 11, "#8fc3dd", "left", 800);
     const words = S.lastDecision.split(" ");
-    text(words.slice(0, 4).join(" "), W - 284, 468, 11, "#ffd166", "left", 700);
+    text(words.slice(0, 6).join(" "), W - 284, 468, 11, "#ffd166", "left", 700);
   }
   drawPhysicsStrip(330, 486, 620);
   if (S.fault) drawDecisionCard(W / 2 - 310, 168, 620);
@@ -744,8 +846,8 @@ function drawAtlas() {
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = "rgba(140,210,240,0.16)"; ctx.lineWidth = 1;
   for (let i = 0; i < 12; i++) { ctx.beginPath(); ctx.moveTo(70 + i * 74, 108); ctx.lineTo(70 + i * 74, 650); ctx.stroke(); ctx.beginPath(); ctx.moveTo(60, 118 + i * 47); ctx.lineTo(900, 118 + i * 47); ctx.stroke(); }
-  shadowText("ARCHIPELAGO ATLAS — 12 islands · 96 zones · 11,520 sorties", 36, 42, 30, "#ffd166", "left", 900);
-  text(`● ${96 - S.doused.size} burning    ● ${S.doused.size} green again    ◆ landmark    ✈ you`, 36, 78, 17, "#eaf6ff", "left", 700);
+  shadowText("ARCHIPELAGO ATLAS — 12 islands · 96 zones · 12 runways · 11,520 sorties", 36, 42, 27, "#ffd166", "left", 900);
+  text(`● ${96 - S.doused.size} burning    ● ${S.doused.size} green again    ◆ landmark    ▬ runway (land = fuel + repair)    ✈ you`, 36, 78, 16, "#eaf6ff", "left", 700);
   ISLANDS.forEach((isl, i) => {
     const c = mapXY(isl.x, isl.y), rx = isl.rx / 8600 * 840, ry = isl.ry / 7600 * 530;
     ctx.fillStyle = "#ecd29a"; ctx.beginPath(); ctx.ellipse(c.x, c.y, rx * 1.07, ry * 1.07, 0, 0, 6.283); ctx.fill();
@@ -926,7 +1028,7 @@ function drawDebrief() {
   S.score = 5200; S.scoops = 5; S.drops = 4; S.faultsSeen = 3; S.decisions = 2;
   drawEndPanel(false, 650, 62, 606, 596, true);
   Object.assign(S, keep);
-  text("Enter — fly again · 11,520 sorties = 60 missions × 24 aircraft × 8 weathers · 36 faults × 3 decisions each", W / 2, 690, 16, "#ffffff", "center", 800);
+  text("Enter — fly again · 11,520 sorties = 60 missions × 24 aircraft × 8 weathers · 36 faults × 3 decisions · 12 runways", W / 2, 690, 16, "#ffffff", "center", 800);
 }
 function drawHelp() {
   drawFlight();
@@ -936,9 +1038,11 @@ function drawHelp() {
     "1. SCOOP — fly low (under 26 m) over open sea, hold Shift.",
     "   The belly tank fills as you skim; spray flies, speed drags.",
     "2. CLIMB — rise above 30 m and line up on a burning zone (Z1–Z96).",
-    "3. RAIN — hold Space: a rain curtain falls from the belly.",
-    "   Wind drifts it — aim upwind. Zones turn green tree by tree.",
-    "4. GREEN — douse the mode target before fire reaches a village.",
+    "3. RAIN — hold Space: rain lands ahead of you (forward throw +",
+    "   wind drift). Watch the DROP reticle, release early, aim upwind.",
+    "4. LAND — low + slow (under 32 m, under 150 kt) on any of the 12",
+    "   island runways (09/27) to refuel and repair every fault.",
+    "5. GREEN — douse the mode target before fire reaches a village.",
     "",
     "Arrows / WASD steer & climb · +/− throttle · mouse hold steers",
     "C cockpit · M archipelago atlas · H hangar, ledger & stamps",
@@ -948,7 +1052,7 @@ function drawHelp() {
     "96 zones, 36 landmarks, 120 stamps, 36 faults × 3 decisions.",
     "Tank weight is physics: full tank = higher stall, slower climb.",
   ];
-  lines.forEach((l, i) => text(l, W / 2 - 360, 196 + i * 32, 19, "#eaf6ff", "left", 650));
+  lines.forEach((l, i) => text(l, W / 2 - 360, 188 + i * 29, 18, "#eaf6ff", "left", 650));
 }
 // ---- input -----------------------------------------------------------------
 function press(key) {
@@ -990,15 +1094,16 @@ function setupShot() {
   const preGreen = (n) => { S.doused = new Set(); for (let id = 1; id <= n; id++) S.doused.add(id); };
   if (SHOT === "drop") {
     resetRun(0); preGreen(40); S.doused.add(65); S.doused.add(66); S.doused.add(72); // 43/96, Amber valley west half green
-    S.x = 250; S.y = 900; S.heading = -Math.PI / 2 + 0.06; S.alt = 72; S.speed = 168;
+    S.weather = 1; // Trade Wind 14 kt: drift is visible in the DROP solution
+    S.x = -160; S.y = 1180; S.heading = -Math.PI / 2 + 0.15; S.alt = 88; S.speed = 168; S.bank = 0.35; S.throttle = 0.78;
     S.tank = plane().tank * 0.66; S.dropping = true; S.keys[" "] = true; S.score = 18450; S.scoops = 6; S.drops = 5;
     S.faultsSeen = 2; S.decisions = 2; S.climbRate = 18; S.fuelKg = 4100;
     S.zoneWet.set(71, 0.42); S.zoneWet.set(67, 0.3); S.zoneWet.set(68, 0.18);
     S.popup = "ZONE 43/96 DOUSED ✓"; S.popupT = 99; S.messageT = 0; S.village = 86; S.timeLeft = 318;
-    for (let i = 0; i < 130; i++) S.rain.push({ x: W / 2 + (rnd() - 0.5) * plane().dropWidth * 1.8, y: 500 + rnd() * 145, vy: 360, vx: 8, life: 9 });
+    for (let i = 0; i < 130; i++) S.rain.push({ x: 612 + (rnd() - 0.5) * plane().dropWidth * 1.5, y: 528 + rnd() * 118, vy: 360, vx: 14, life: 9 });
   } else if (SHOT === "cockpit") {
     resetRun(1); S.doused = new Set(); for (let id = 9; id <= 35; id++) S.doused.add(id); S.weather = 6; S.cockpit = true;
-    S.x = 0; S.y = -1250; S.heading = -Math.PI / 2; S.alt = 112; S.speed = 176;
+    S.x = 0; S.y = -1250; S.heading = -Math.PI / 2; S.alt = 112; S.speed = 176; S.bank = 0.18;
     S.tank = plane().tank * 0.74; S.score = 12900; S.village = 79; S.timeLeft = 402; S.messageT = 0;
     S.faultsSeen = 4; S.decisions = 3; S.climbRate = 9; S.fuelKg = 2860;
     S.lastDecision = "Scoop probe bent → Hard skim to straighten";
@@ -1043,13 +1148,15 @@ requestAnimationFrame(frame);
 
 // Debug / bot surface for playtests (not used by normal play).
 window.__emberwing = {
-  state: S, counts: COUNTS, resetRun, decide, raiseFault, phys,
+  state: S, counts: COUNTS, resetRun, decide, raiseFault, phys, dropSolution, landingCheck, runways: RUNWAYS,
   step(seconds) { const n = Math.round(seconds * 60); for (let i = 0; i < n; i++) update(1 / 60); return this.summary(); },
   summary() {
     return { screen: S.screen, doused: S.doused.size, tank: Math.round(S.tank), alt: Math.round(S.alt),
       speed: Math.round(S.speed), x: Math.round(S.x), y: Math.round(S.y), score: S.score,
       scoops: S.scoops, drops: S.drops, won: S.won, lost: S.lost, stamps: stampsEarned(),
       fault: S.fault ? S.fault.name : null, decisions: S.decisions,
-      stallKt: phys().stallKt, grossT: Math.round(phys().grossKg / 100) / 10, sortie: S.sortie };
+      stallKt: phys().stallKt, grossT: Math.round(phys().grossKg / 100) / 10, sortie: S.sortie,
+      landings: S.landings, fuelKg: Math.round(S.fuelKg), stallWarn: S.stallWarn,
+      dropThrowM: Math.round(dropSolution(S, weather().wind).throwM) };
   },
 };
