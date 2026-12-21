@@ -3,8 +3,11 @@
 // and drop a visible rain curtain on burning zones. Every zone you douse
 // turns from flame and smoke to green, island by island, until the whole
 // archipelago is green again. 12 islands, 96 named fire zones, 24 aircraft,
-// 60 rescue missions, 36 landmarks, 8 weather patterns, 120 rescue stamps.
-import { ISLANDS, ZONES, AIRCRAFT, MISSIONS, LANDMARKS, WEATHER, STAMPS, MODES, COUNTS } from "./data.js";
+// 60 rescue missions, 36 landmarks, 8 weather patterns, 120 rescue stamps,
+// 36 in-flight faults with 3-way decision cards, and 11,520 sorties
+// (60 missions x 24 aircraft x 8 weathers). Tank weight is real physics:
+// a full belly tank raises stall speed, kills climb and widens turns.
+import { ISLANDS, ZONES, AIRCRAFT, MISSIONS, LANDMARKS, WEATHER, STAMPS, MODES, COUNTS, FAULTS, SORTIES } from "./data.js";
 import { initAudio, setEngine, setRain, chime } from "./audio.js";
 
 const W = 1280, H = 720;
@@ -33,7 +36,50 @@ const S = {
   autopilot: false, won: false, lost: false, drops: 0, scoops: 0, selectedStamp: 0,
   mouseX: W / 2, mouseY: H / 2, mouseDown: false, keys: {}, buttons: [],
   rain: [], spray: [], smoke: [], sparks: [],
+  mods: null, fault: null, faultAt: 22, faultsSeen: 0, decisions: 0,
+  fuelKg: 0, sortie: 1, lastDecision: "", creepMul: 1, leak: 0,
 };
+function freshMods() {
+  return { scoop: 1, drop: 1, turn: 1, speed: 1, climb: 1, score: 1, drain: 1,
+    stall: 0, speedCap: 0, tankCap: 0, pitot: 0, tankLie: 0, gps: 0, fuel: 1 };
+}
+S.mods = freshMods();
+// Live flight physics: gross weight drives stall, climb and turn.
+function phys() {
+  const p = plane(), m = S.mods;
+  const grossKg = p.emptyKg + S.tank * 1000;
+  const load = grossKg / p.emptyKg;
+  const stallKt = Math.round(p.stallKt * Math.sqrt(load)) + m.stall;
+  const climbMs = 13.5 * Math.pow(1 / load, 1.35) * m.climb;
+  const wingLoad = Math.round(grossKg / p.wingM2);
+  const turnDeg = Math.round(p.turn / load * m.turn);
+  return { grossKg, load, stallKt, climbMs, wingLoad, turnDeg };
+}
+function raiseFault(idx) {
+  const f = FAULTS[idx % FAULTS.length];
+  S.fault = f; S.faultsSeen++;
+  say(`FAULT ${f.id}/36: ${f.name} — ${f.effect}. Press 7, 8 or 9.`);
+}
+function decide(n) {
+  if (!S.fault) return;
+  const c = S.fault.choices[n]; if (!c) return;
+  const m = c.mods, p = plane();
+  for (const k of ["scoop", "drop", "turn", "speed", "climb", "score", "drain", "fuel"])
+    if (m[k]) S.mods[k] *= m[k];
+  for (const k of ["stall", "speedCap", "tankCap", "pitot", "tankLie", "gps"])
+    if (m[k]) S.mods[k] += m[k];
+  if (m.tank) S.tank = Math.max(0, Math.min(p.tank, S.tank + m.tank));
+  if (m.tankFrac) S.tank *= m.tankFrac;
+  if (m.time && S.timeLeft !== Infinity) S.timeLeft = Math.max(5, S.timeLeft + m.time);
+  if (m.village) S.village = Math.max(0, Math.min(100, S.village + m.village));
+  if (m.scoreAdd) S.score += m.scoreAdd;
+  if (m.creep) S.creepMul *= m.creep;
+  if (m.leak) S.leak += m.leak;
+  S.decisions++;
+  S.lastDecision = `${S.fault.name} → ${c.label} (${c.note})`;
+  say(S.lastDecision, `DECISION ${S.decisions}: ${c.note.toUpperCase()}`);
+  S.fault = null; S.faultAt = S.time + 52;
+}
 function plane() { return AIRCRAFT[S.planeIdx]; }
 function weather() { return WEATHER[S.weather]; }
 function say(msg, popup) { S.message = msg; S.messageT = 4; if (popup) { S.popup = popup; S.popupT = 3.2; } statusEl.textContent = msg; }
@@ -47,6 +93,10 @@ function resetRun(modeIdx, missionIdx) {
   S.doused = new Set(); S.zoneWet = new Map(); S.score = 0; S.time = 0;
   S.timeLeft = m.minutes ? m.minutes * 60 : Infinity; S.village = 100;
   S.won = false; S.lost = false; S.drops = 0; S.scoops = 0; S.rain = []; S.spray = [];
+  S.mods = freshMods(); S.fault = null; S.faultAt = 22; S.faultsSeen = 0; S.decisions = 0;
+  S.creepMul = 1; S.leak = 0; S.lastDecision = "";
+  S.fuelKg = plane().fuelKg;
+  S.sortie = (S.mission * 24 + S.planeIdx) * 8 + S.weather + 1;
   S.screen = "flight";
   say(`${m.name}: douse ${m.target} zones. Skim the sea low to scoop, then rain on the fire.`);
 }
@@ -86,12 +136,19 @@ function update(dt) {
   if (k["+"] || k["="]) S.throttle = Math.min(1, S.throttle + dt * 0.5);
   if (k["-"] || k["_"]) S.throttle = Math.max(0.15, S.throttle - dt * 0.5);
   if (S.autopilot) autopilot(dt, (t, c) => { turn = t; climb = c; });
-  S.heading += turn * (p.turn * Math.PI / 180) * dt * (S.speed / 150);
+  const ph = phys();
+  S.heading += turn * (ph.turnDeg * Math.PI / 180) * dt * (S.speed / 150);
   S.bank += ((turn * 0.85) - S.bank) * Math.min(1, dt * 5);
-  const stall = S.speed < 78;
-  S.alt += (climb * 46 - (stall ? 34 : 0)) * dt;
+  const stall = S.speed < ph.stallKt;
+  S.climbRate = climb * ph.climbMs * 3.4 - (stall ? 30 : 0);
+  S.alt += S.climbRate * dt;
   S.alt = Math.max(4, Math.min(320, S.alt));
-  const targetSpeed = 70 + S.throttle * 190 - Math.max(0, climb) * 22 - (S.scooping ? 26 : 0);
+  const tankDrag = (S.tank / p.tank) * 34;
+  const targetSpeed = Math.min(70 + S.throttle * 190 - Math.max(0, climb) * 22 - tankDrag - (S.scooping ? 26 : 0),
+    300 + S.mods.speedCap) * S.mods.speed;
+  S.fuelKg = Math.max(0, S.fuelKg - dt * (6 + S.throttle * 14) * S.mods.fuel);
+  if (S.leak) S.tank = Math.max(0, S.tank - S.leak * dt / 60);
+  if (!S.fault && S.time >= S.faultAt && S.mode !== 2) raiseFault((S.faultsSeen * 7 + S.mission * 3 + S.planeIdx) % 36);
   S.speed += (targetSpeed - S.speed) * Math.min(1, dt * 0.8);
   const wind = weather().wind;
   S.x += (Math.cos(S.heading) * S.speed + wind * 0.55) * dt;
@@ -100,10 +157,10 @@ function update(dt) {
 
   const isl = overIsland(S.x, S.y);
   const wantScoop = !!(k.Shift || k.f || S.autoScoop);
-  S.scooping = wantScoop && !isl && S.alt < 26 && S.tank < p.tank;
+  S.scooping = wantScoop && !isl && S.alt < 26 && S.tank < p.tank + S.mods.tankCap;
   if (S.scooping) {
     const before = S.tank;
-    S.tank = Math.min(p.tank, S.tank + p.scoop * dt * 2.2);
+    S.tank = Math.min(p.tank + S.mods.tankCap, S.tank + p.scoop * S.mods.scoop * dt * 2.2);
     if (before === 0) S.scoops++;
     for (let i = 0; i < 3; i++) S.spray.push({ x: W / 2 + (rnd() - 0.5) * 150, y: 612 + rnd() * 16, vx: (rnd() - 0.5) * 90, vy: -60 - rnd() * 110, life: 0.7 });
     if (S.tank >= p.tank && before < p.tank) say("Tank full — climb and rain on the fire! [Space]", `TANK FULL ${p.tank} t`);
@@ -115,7 +172,7 @@ function update(dt) {
   if (wantDrop && S.tank <= 0) say("Tank empty — skim the sea low and hold Shift to scoop.");
   if (S.dropping) {
     if (!S.wasDropping) S.drops++;
-    S.tank = Math.max(0, S.tank - dt * 16);
+    S.tank = Math.max(0, S.tank - dt * 16 * S.mods.drain);
     const driftX = wind * 2.4;
     for (let i = 0; i < 7; i++) S.rain.push({ x: W / 2 + (rnd() - 0.5) * p.dropWidth * 1.7, y: 512 - S.alt * 0.55, vy: 330 + rnd() * 160, vx: driftX + (rnd() - 0.5) * 26, life: 1.1 });
     const gx = S.x + wind * 1.6, gy = S.y;
@@ -123,7 +180,7 @@ function update(dt) {
       if (S.doused.has(z.id)) continue;
       const d = Math.hypot(z.x - gx, z.y - gy);
       if (d < p.dropWidth + 46) {
-        const wet = (S.zoneWet.get(z.id) || 0) + dt * (1.7 - d / (p.dropWidth + 90));
+        const wet = (S.zoneWet.get(z.id) || 0) + dt * (1.7 - d / (p.dropWidth + 90)) * S.mods.drop;
         S.zoneWet.set(z.id, wet);
         if (wet > 0.55 + z.intensity * 0.16) douseZone(z);
       }
@@ -134,7 +191,7 @@ function update(dt) {
 
   // Fire creeps toward villages while zones burn.
   const burning = 96 - S.doused.size;
-  if (S.mode !== 2) S.village -= dt * burning * 0.0016;
+  if (S.mode !== 2) S.village -= dt * burning * 0.0016 * S.creepMul;
   if (S.messageT > 0) S.messageT -= dt;
   if (S.popupT > 0) S.popupT -= dt;
   updateParticles(dt);
@@ -144,7 +201,7 @@ function update(dt) {
 }
 function douseZone(z) {
   S.doused.add(z.id); S.zoneWet.delete(z.id);
-  S.score += 100 * z.intensity + Math.round(S.tank);
+  S.score += Math.round((100 * z.intensity + Math.round(S.tank)) * S.mods.score);
   chime(true);
   const isl = ISLANDS[z.island];
   if (islandGreen(z.island)) say(`${isl.name} is fully green — ${isl.village} is safe!`, `${isl.name.toUpperCase()} GREEN ✓`);
@@ -462,6 +519,71 @@ function gauge(cx, cy, r, label, value, frac, color) {
   text(value, cx, cy - 4, r * 0.52, "#ffffff", "center", 900);
   text(label, cx, cy + r * 0.52, 11, "#bfe3f5", "center", 800);
 }
+
+// ---- dense instrument rails: every panel full of live numbers ------------
+function drawFireLedger(x, y, w) {
+  const rows = [...ZONES].filter((z) => !S.doused.has(z.id))
+    .map((z) => ({ z, d: Math.round(Math.hypot(z.x - S.x, z.y - S.y)) }))
+    .sort((a, b) => a.d - b.d).slice(0, 7);
+  panel(x, y, w, 196);
+  text(`FIRE LEDGER · ${96 - S.doused.size} BURNING`, x + 12, y + 17, 14, "#ffb59a", "left", 900);
+  text("ZONE        INT   DIST    WET", x + 12, y + 37, 10.5, "#8fc3dd", "left", 700);
+  rows.forEach((r, i) => {
+    const ry = y + 56 + i * 20, wet = Math.min(1, (S.zoneWet.get(r.z.id) || 0) / (0.55 + r.z.intensity * 0.16));
+    text(`Z${r.z.id} ${ISLANDS[r.z.island].name.split(" ")[0]}`, x + 12, ry, 12, "#ffffff", "left", 700);
+    text("▮".repeat(r.z.intensity), x + 108, ry, 11, "#ff7b33", "left", 900);
+    text(`${r.d}m`, x + 158, ry, 12, "#ffd9c2", "left", 700);
+    rr(x + 202, ry - 5, 38, 9, 4); ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill();
+    if (wet > 0) { rr(x + 202, ry - 5, 38 * wet, 9, 4); ctx.fillStyle = "#35b6e8"; ctx.fill(); }
+  });
+}
+function drawIslandBoard(x, y, w) {
+  panel(x, y, w, 196);
+  text("ISLAND BOARD · GREEN / 8", x + 12, y + 17, 14, "#baffc9", "left", 900);
+  ISLANDS.forEach((isl, i) => {
+    const col = i < 6 ? 0 : 1, row = i % 6;
+    const cx = x + 12 + col * 122, ry = y + 42 + row * 25;
+    const green = ZONES.filter((z) => z.island === i && S.doused.has(z.id)).length;
+    text(isl.name.split(" ").slice(0, 2).join(" "), cx, ry, 10.5, "#eaf6ff", "left", 700);
+    rr(cx, ry + 8, 108, 7, 3); ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill();
+    if (green) { rr(cx, ry + 8, 108 * green / 8, 7, 3); ctx.fillStyle = green === 8 ? "#58d977" : "#a9d657"; ctx.fill(); }
+    text(`${green}/8`, cx + 108, ry, 10.5, green === 8 ? "#baffc9" : "#ffd9c2", "right", 900);
+  });
+}
+function drawPhysicsStrip(x, y, w) {
+  const ph = phys(), p = plane();
+  panel(x, y, w, 54);
+  const cells = [
+    ["GROSS", `${(ph.grossKg / 1000).toFixed(1)}t`], ["STALL", `${ph.stallKt}kt`],
+    ["CLIMB", `${(S.climbRate / 3.4 || 0).toFixed(1)}m/s`], ["WING", `${ph.wingLoad}kg/m²`],
+    ["TURN", `${ph.turnDeg}°/s`], ["FUEL", `${Math.round(S.fuelKg)}kg`],
+    ["ENG", `${Math.round(612 + S.throttle * 338 + (S.tank / p.tank) * 46)}°C`],
+    ["SORTIE", `${S.sortie.toLocaleString()}/${SORTIES.toLocaleString()}`],
+  ];
+  const cw = w / cells.length;
+  cells.forEach((c, i) => {
+    text(c[0], x + cw * i + cw / 2, y + 15, 10, "#8fc3dd", "center", 800);
+    text(c[1], x + cw * i + cw / 2, y + 36, 15, c[0] === "STALL" && S.speed < ph.stallKt + 12 ? "#ff9a8a" : "#ffffff", "center", 900);
+  });
+}
+function drawDecisionCard(x, y, w) {
+  if (!S.fault) return;
+  const f = S.fault;
+  panel(x, y, w, 158, "rgba(66,26,10,0.94)");
+  ctx.strokeStyle = "#ff7b33"; ctx.lineWidth = 2.5; rr(x, y, w, 158, 12); ctx.stroke();
+  text(`⚠ FAULT ${f.id}/36 · ${f.lamp}`, x + 16, y + 22, 15, "#ffb59a", "left", 900);
+  text(f.name, x + w - 16, y + 22, 17, "#ffffff", "right", 900);
+  text(f.effect, x + 16, y + 46, 14, "#ffd9c2", "left", 700);
+  f.choices.forEach((c, i) => {
+    const cy = y + 72 + i * 28;
+    rr(x + 12, cy - 12, w - 24, 24, 7);
+    ctx.fillStyle = i === 0 ? "rgba(255,123,51,0.35)" : "rgba(255,255,255,0.10)"; ctx.fill();
+    text(`${7 + i}`, x + 26, cy, 15, "#ffd166", "center", 900);
+    text(c.label, x + 44, cy, 14, "#ffffff", "left", 800);
+    text(c.note, x + w - 20, cy, 13, "#9fe8ff", "right", 800);
+    S.buttons.push({ x: x + 12, y: cy - 12, w: w - 24, h: 24, act: () => decide(i) });
+  });
+}
 function drawHUD(cockpit) {
   const p = plane(), target = MODES[S.mode].target;
   // compass strip top-centre
@@ -476,8 +598,8 @@ function drawHUD(cockpit) {
   // top-left identity + objective
   panel(14, 12, 318, 86);
   text("EMBERWING", 28, 34, 24, "#ffd166", "left", 900);
-  text(`${MODES[S.mode].name} · ${weather().name}`, 28, 58, 14, "#eaf6ff", "left", 700);
-  text(`Mission ${S.mission + 1}/60 · ${p.name}`, 28, 80, 13, "#bfe3f5", "left", 600);
+  text(`${MODES[S.mode].name} · ${weather().name} · wind ${weather().wind}kt`, 28, 58, 14, "#eaf6ff", "left", 700);
+  text(`Mission ${S.mission + 1}/60 · ${p.name} · faults ${S.faultsSeen}/36`, 28, 80, 13, "#bfe3f5", "left", 600);
   // top-right score block
   panel(W - 332, 12, 318, 86);
   text(`ZONES ${S.doused.size}/96`, W - 28, 34, 25, "#baffc9", "right", 900);
@@ -495,8 +617,7 @@ function drawHUD(cockpit) {
   rr(W - 330, H - 78, 298, 22, 8); ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill();
   const frac = S.tank / p.tank;
   if (frac > 0) { rr(W - 330, H - 78, 298 * frac, 22, 8); ctx.fillStyle = "#35b6e8"; ctx.fill(); }
-  text(S.scooping ? "SCOOPING THE SEA…" : S.dropping ? "RAIN CURTAIN AWAY!" : S.tank <= 0 ? "Hold Shift low over sea to scoop" : "Space = drop rain · Shift = scoop", W - 330, H - 38, 14, S.dropping ? "#9fe8ff" : "#bfe3f5", "left", 700);
-  text(`Wind ${weather().wind} kt → drift`, W - 330, H - 18 + 0, 12, "#8fc3dd", "left", 600);
+  text((S.scooping ? "SCOOPING THE SEA…" : S.dropping ? "RAIN CURTAIN AWAY!" : S.tank <= 0 ? "Hold Shift low over sea to scoop" : "Space = drop rain · Shift = scoop") + ` · wind ${weather().wind}kt drift ${Math.round(weather().wind * 2.4)}m`, W - 330, H - 38, 13.5, S.dropping ? "#9fe8ff" : "#bfe3f5", "left", 700);
   }
   // nearest-fire arrow
   const z = nearestBurning();
@@ -506,14 +627,20 @@ function drawHUD(cockpit) {
     ctx.fillStyle = "#ff7b33"; ctx.beginPath(); ctx.moveTo(0, -15); ctx.lineTo(9, 9); ctx.lineTo(-9, 9); ctx.closePath(); ctx.fill(); ctx.restore();
     shadowText(`fire ${Math.round(Math.hypot(z.x - S.x, z.y - S.y))} m`, W / 2, 122, 13, "#ffd9c2", "center", 800);
   }
-  if (S.popupT > 0) {
+  if (S.popupT > 0 && !S.fault) {
     panel(W / 2 - 215, 138, 430, 46, "rgba(18,84,44,0.88)");
     text(S.popup, W / 2, 161, 24, "#eaffea", "center", 900);
-  } else if (S.messageT > 0 && S.message) {
+  } else if (S.messageT > 0 && S.message && !S.fault) {
     panel(W / 2 - 330, 138, 660, 40);
     text(S.message, W / 2, 158, 16, "#ffffff", "center", 700);
   }
-  if (!cockpit) text("Arrows/WASD fly · Shift scoop · Space rain · C cockpit · M atlas · H hangar · P pause", W / 2, H - 14, 13, "rgba(255,255,255,0.85)", "center", 600);
+  if (!cockpit) {
+    drawFireLedger(14, 110, 252);
+    drawIslandBoard(W - 266, 110, 252);
+    drawPhysicsStrip(330, H - 96, 590);
+    if (S.fault) drawDecisionCard(W / 2 - 310, 196, 620);
+    text("Arrows/WASD fly · Shift scoop · Space rain · 7/8/9 decide fault · C cockpit · M atlas · H hangar", W / 2, H - 14, 13, "rgba(255,255,255,0.85)", "center", 600);
+  }
 }
 function drawFlight() {
   const dusk = S.weather === 6 || SHOT === "cockpit";
@@ -567,7 +694,46 @@ function drawCockpit(dusk) {
   ctx.strokeStyle = "#0c161f"; ctx.lineWidth = 15; ctx.lineCap = "round";
   ctx.beginPath(); ctx.arc(0, 26, 74, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke();
   ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.arc(0, 0, 13, 0, 6.283); ctx.fill(); ctx.restore();
-  shadowText("EMBERWING COCKPIT — fire line ahead, tank and wind lit", W / 2, 196, 19, "#ffffff", "center", 800);
+  // annunciator panel: 36 fault lamps, lit = seen this sortie
+  panel(66, 150, 232, 322, "rgba(10,26,40,0.88)");
+  text("ANNUNCIATOR · 36 FAULTS", 80, 170, 13, "#ffb59a", "left", 900);
+  FAULTS.forEach((f, i) => {
+    const col = i % 3, row = Math.floor(i / 3);
+    const lx = 78 + col * 72, ly = 186 + row * 21;
+    const lit = S.fault && S.fault.id === f.id, seen = f.id <= S.faultsSeen;
+    rr(lx, ly, 66, 17, 4);
+    ctx.fillStyle = lit ? "#e83e1e" : seen ? "rgba(255,209,102,0.55)" : "rgba(255,255,255,0.10)"; ctx.fill();
+    text(f.lamp, lx + 33, ly + 9, 9, lit ? "#ffffff" : seen ? "#3a2a08" : "#9fc6da", "center", 900);
+  });
+  text(`decisions made ${S.decisions}`, 80, 452, 12, "#bfe3f5", "left", 700);
+  // checklist + live numbers panel
+  panel(W - 298, 150, 232, 322, "rgba(10,26,40,0.88)");
+  text("SCOOP → RAIN CHECKLIST", W - 284, 170, 13, "#baffc9", "left", 900);
+  const ph = phys();
+  const checks = [
+    [`Tank ${Math.round(S.tank)}/${p.tank + S.mods.tankCap} t`, S.tank > p.tank * 0.5],
+    [`Gross ${(ph.grossKg / 1000).toFixed(1)} t`, true],
+    [`Stall ${ph.stallKt} kt · spd ${Math.round(S.speed)}`, S.speed > ph.stallKt + 15],
+    [`Climb ${(S.climbRate / 3.4 || 0).toFixed(1)} m/s`, S.climbRate > 0],
+    [`Alt ${Math.round(S.alt)} m ${S.alt > 30 ? "· drop ok" : "· scoop ht"}`, S.alt > 30],
+    [`Wind ${weather().wind} kt drift ${Math.round(weather().wind * 2.4)} m`, weather().wind < 20],
+    [`Fuel ${Math.round(S.fuelKg)} kg`, S.fuelKg > 900],
+    [`Village ${Math.max(0, Math.round(S.village))}%`, S.village > 40],
+    [`Zones ${S.doused.size}/96 · target ${MODES[S.mode].target}`, S.doused.size >= MODES[S.mode].target / 2],
+    [`Sortie ${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()}`, true],
+  ];
+  checks.forEach((c, i) => {
+    text(c[1] ? "☑" : "☐", W - 284, 196 + i * 26, 15, c[1] ? "#58d977" : "#ffb59a", "left", 900);
+    text(c[0], W - 262, 196 + i * 26, 13.5, "#eaf6ff", "left", 700);
+  });
+  if (S.lastDecision) {
+    text("LAST DECISION", W - 284, 452, 11, "#8fc3dd", "left", 800);
+    const words = S.lastDecision.split(" ");
+    text(words.slice(0, 4).join(" "), W - 284, 468, 11, "#ffd166", "left", 700);
+  }
+  drawPhysicsStrip(330, 486, 620);
+  if (S.fault) drawDecisionCard(W / 2 - 310, 168, 620);
+  else shadowText("EMBERWING COCKPIT — fire line ahead, every lamp lit", W / 2, 196, 19, "#ffffff", "center", 800);
   if (S.dropping) shadowText("RAIN CURTAIN AWAY", W / 2, 430, 26, "#9fe8ff", "center", 900);
 }
 // ---- proof screens: atlas / hangar / ledger / album ------------------------
@@ -578,7 +744,7 @@ function drawAtlas() {
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = "rgba(140,210,240,0.16)"; ctx.lineWidth = 1;
   for (let i = 0; i < 12; i++) { ctx.beginPath(); ctx.moveTo(70 + i * 74, 108); ctx.lineTo(70 + i * 74, 650); ctx.stroke(); ctx.beginPath(); ctx.moveTo(60, 118 + i * 47); ctx.lineTo(900, 118 + i * 47); ctx.stroke(); }
-  shadowText("ARCHIPELAGO ATLAS — 12 islands · 96 fire zones · 36 landmarks", 36, 42, 30, "#ffd166", "left", 900);
+  shadowText("ARCHIPELAGO ATLAS — 12 islands · 96 zones · 11,520 sorties", 36, 42, 30, "#ffd166", "left", 900);
   text(`● ${96 - S.doused.size} burning    ● ${S.doused.size} green again    ◆ landmark    ✈ you`, 36, 78, 17, "#eaf6ff", "left", 700);
   ISLANDS.forEach((isl, i) => {
     const c = mapXY(isl.x, isl.y), rx = isl.rx / 8600 * 840, ry = isl.ry / 7600 * 530;
@@ -619,9 +785,14 @@ function drawAtlas() {
     text(`${lm.icon} ${lm.name}`, 942 + col * 166, 160 + row * 19.5, 11, "#eaf6ff", "left", 600);
   });
   text("8 WEATHER PATTERNS", 942, 528, 17, "#ffd166", "left", 900);
-  WEATHER.forEach((w, i) => text(`${i === S.weather ? "▶" : "·"} ${w.name} ${w.wind}kt`, 942 + (i % 2) * 166, 554 + Math.floor(i / 2) * 21, 12.5, i === S.weather ? "#9fe8ff" : "#cfe9f7", "left", 700));
-  text(`Stamps ${stampsEarned()}/120 · Score ${S.score.toLocaleString()}`, 942, 648, 15, "#baffc9", "left", 800);
-  text("M / Esc — back to flight", 36, H - 24, 15, "#bfe3f5", "left", 700);
+  WEATHER.forEach((w, i) => {
+    const wx = 942 + (i % 2) * 166, wy = 554 + Math.floor(i / 2) * 21;
+    if (i === S.weather) { rr(wx - 4, wy - 9, 160, 18, 5); ctx.fillStyle = "rgba(53,182,232,0.30)"; ctx.fill(); }
+    text(`${i === S.weather ? "▶" : "·"} ${w.name} ${w.wind}kt`, wx, wy, 12.5, i === S.weather ? "#9fe8ff" : "#cfe9f7", "left", 700);
+    S.buttons.push({ x: wx - 4, y: wy - 9, w: 160, h: 18, act: () => { S.weather = i; S.sortie = (S.mission * 24 + S.planeIdx) * 8 + i + 1; say(`Weather ${w.name}: sortie ${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()}.`); } });
+  });
+  text(`Stamps ${stampsEarned()}/120 · Score ${S.score.toLocaleString()}`, 942, 636, 15, "#baffc9", "left", 800);
+  text(`60 missions × 24 aircraft × 8 weathers = ${SORTIES.toLocaleString()} sorties · click weather to change · M / Esc back`, 36, H - 24, 15, "#bfe3f5", "left", 700);
 }
 function miniPlane(cx, cy, s, p) {
   ctx.save(); ctx.translate(cx, cy); ctx.scale(s, s);
@@ -636,8 +807,8 @@ function drawHangar() {
   const g = ctx.createLinearGradient(0, 0, 0, H);
   g.addColorStop(0, "#17344a"); g.addColorStop(1, "#0b2033");
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  shadowText("HANGAR & LEDGER — 24 aircraft · 60 missions · 120 rescue stamps", 32, 38, 29, "#ffd166", "left", 900);
-  text("Click an aircraft or mission · H / Esc back to flight", 32, 70, 15, "#bfe3f5", "left", 700);
+  shadowText("HANGAR & LEDGER — 11,520 sorties · 24 aircraft · 60 missions", 32, 38, 29, "#ffd166", "left", 900);
+  text(`Sortie ${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()} = mission × aircraft × weather · click aircraft/mission · T weather · H back`, 32, 70, 15, "#bfe3f5", "left", 700);
   // 24 aircraft grid 4 x 6
   AIRCRAFT.forEach((p, i) => {
     const col = i % 4, row = Math.floor(i / 4);
@@ -649,6 +820,7 @@ function drawHangar() {
     text(p.name, x + 66, y + 16, 12.5, "#ffffff", "left", 800);
     text(p.type, x + 66, y + 32, 10.5, "#bfe3f5", "left", 600);
     text(`tank ${p.tank}t · drop ${p.dropWidth}m`, x + 66, y + 48, 10.5, "#9fe8ff", "left", 700);
+    text(`${(p.emptyKg / 1000).toFixed(0)}t empty · stall ${p.stallKt}kt`, x + 66, y + 61, 9.5, "#8fc3dd", "left", 600);
     S.buttons.push({ x, y, w: 148, h: 66, act: () => { S.planeIdx = i; say(`${p.name} selected: tank ${p.tank} t, scoop ${p.scoop}, turn ${p.turn}°/s, drop ${p.dropWidth} m.`); } });
   });
   // 60-mission ledger, two columns of 30
@@ -682,7 +854,7 @@ function drawTitle() {
   panel(W / 2 - 470, 26, 940, 168, "rgba(8,28,42,0.78)");
   shadowText("EMBERWING", W / 2, 76, 74, "#ffd166", "center", 900);
   text("Scoop the Sea · Rain on the Fire · Green the Islands Again", W / 2, 128, 25, "#ffffff", "center", 800);
-  text("12 islands · 96 fire zones · 24 aircraft · 60 missions · 36 landmarks · 120 stamps = 336", W / 2, 164, 19, "#9fe8ff", "center", 800);
+  text("11,520 sorties = 60 missions × 24 aircraft × 8 weathers · 96 fire zones · 36 faults × 3 decisions", W / 2, 164, 19, "#9fe8ff", "center", 800);
   MODES.forEach((m, i) => {
     const x = W / 2 - 450 + i * 308, y = 548;
     rr(x, y, 292, 96, 16); ctx.fillStyle = i === 0 ? "rgba(232,84,47,0.92)" : "rgba(8,28,42,0.85)"; ctx.fill();
@@ -695,24 +867,66 @@ function drawTitle() {
   panel(W / 2 - 450, 656, 900, 44);
   text("Arrows/WASD fly · Shift skim-scoop the sea · Space rain curtain · C cockpit · M atlas · H hangar", W / 2, 678, 16, "#ffffff", "center", 700);
 }
+function endStats(win) {
+  const greenIslands = ISLANDS.filter((_, i) => islandGreen(i)).length;
+  return [
+    ["Zones doused", `${S.doused.size} / 96`], ["Islands fully green", `${greenIslands} / 12`],
+    ["Rescue stamps", `${stampsEarned()} / 120`], ["Scoops / rain drops", `${S.scoops} / ${S.drops}`],
+    ["Faults / decisions", `${S.faultsSeen} / ${S.decisions}`],
+    ["Sortie", `${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()}`],
+    ["Score", S.score.toLocaleString()],
+    ["Medal", !win ? "—" : S.doused.size >= 96 ? "GOLD — Archipelago Saviour" : S.doused.size >= 48 ? "SILVER — Rainmaker" : S.doused.size >= 32 ? "BRONZE — Emberwing" : "—"],
+  ];
+}
+function drawEndPanel(win, x, y, w, h, compact) {
+  panel(x, y, w, h, win ? "rgba(10,64,38,0.96)" : "rgba(72,20,12,0.96)");
+  ctx.strokeStyle = win ? "#58d977" : "#ff7b33"; ctx.lineWidth = 2.5; rr(x, y, w, h, 12); ctx.stroke();
+  shadowText(win ? "🏆 ISLANDS GREEN AGAIN" : "🔥 FIRE TOOK THE VILLAGE", x + w / 2, y + 42, compact ? 27 : 38, win ? "#baffc9" : "#ffb59a", "center", 900);
+  text(win ? "Rain fell where you aimed it. The archipelago breathes again."
+           : "Smoke wins this time — scoop faster, aim upwind, rain again.",
+       x + w / 2, y + 76, compact ? 14.5 : 18, "#ffffff", "center", 700);
+  const rows = endStats(win);
+  rows.forEach((r, i) => {
+    const ry = y + 112 + i * (compact ? 27 : 32);
+    text(r[0], x + 34, ry, compact ? 15 : 18, "#eaf6ff", "left", 700);
+    text(r[1], x + w - 34, ry, compact ? 15 : 18, "#ffd166", "right", 900);
+  });
+  // 12-island ledger strip: green counts per island, numbers not adjectives
+  const ly = y + 112 + rows.length * (compact ? 27 : 32) + 14;
+  text("ISLAND LEDGER — zones green / 8", x + 34, ly, 12, "#8fc3dd", "left", 800);
+  ISLANDS.forEach((isl, i) => {
+    const col = i % 4, row = Math.floor(i / 4);
+    const cx = x + 34 + col * ((w - 68) / 4), cy = ly + 24 + row * 34;
+    const green = ZONES.filter((z) => z.island === i && S.doused.has(z.id)).length;
+    text(isl.name.split(" ").slice(0, 2).join(" "), cx, cy, 11.5, "#ffffff", "left", 700);
+    rr(cx, cy + 10, (w - 68) / 4 - 14, 7, 3); ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill();
+    if (green) { rr(cx, cy + 10, ((w - 68) / 4 - 14) * green / 8, 7, 3); ctx.fillStyle = green === 8 ? "#58d977" : "#ff9a3d"; ctx.fill(); }
+    text(`${green}/8`, cx + (w - 68) / 4 - 14, cy, 11.5, green === 8 ? "#baffc9" : "#ffb59a", "right", 900);
+  });
+}
 function drawEnd(win) {
-  // backdrop: atlas-like archipelago, green or burning
   drawAtlas();
   ctx.fillStyle = win ? "rgba(8,60,34,0.55)" : "rgba(70,16,8,0.55)"; ctx.fillRect(0, 0, W, H);
-  panel(W / 2 - 430, 140, 860, 420, win ? "rgba(10,64,38,0.94)" : "rgba(72,20,12,0.94)");
-  shadowText(win ? "🏆 THE ISLANDS ARE GREEN AGAIN" : "🔥 THE FIRE REACHED THE VILLAGE", W / 2, 216, 40, win ? "#baffc9" : "#ffb59a", "center", 900);
-  text(win ? "Rain fell where you aimed it, and the archipelago breathes again." : "Smoke wins this time — scoop faster, aim upwind, rain again.", W / 2, 262, 19, "#ffffff", "center", 700);
-  const rows = [
-    [`Zones doused`, `${S.doused.size} / 96`], [`Islands fully green`, `${ISLANDS.filter((_, i) => islandGreen(i)).length} / 12`],
-    [`Rescue stamps`, `${stampsEarned()} / 120`], [`Scoops / rain drops`, `${S.scoops} / ${S.drops}`],
-    [`Score`, S.score.toLocaleString()], [`Medal`, S.doused.size >= 96 ? "GOLD — Archipelago Saviour" : S.doused.size >= 48 ? "SILVER — Rainmaker" : S.doused.size >= 32 ? "BRONZE — Emberwing" : "—"],
-  ];
-  rows.forEach((r, i) => {
-    text(r[0], W / 2 - 300, 318 + i * 34, 19, "#eaf6ff", "left", 700);
-    text(r[1], W / 2 + 300, 318 + i * 34, 19, "#ffd166", "right", 900);
-  });
-  rr(W / 2 - 170, 528, 340, 0, 1); // spacer no-op keeps layout honest
-  text("Enter — fly again · H — hangar & ledger · M — atlas", W / 2, 530, 17, "#ffffff", "center", 800);
+  drawEndPanel(win, W / 2 - 440, 96, 880, 512, false);
+  text("Enter — fly again · H — hangar & ledger · M — atlas · T — weather", W / 2, 640, 17, "#ffffff", "center", 800);
+}
+// Debrief board: the win and loss ledgers side by side over the atlas.
+function drawDebrief() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0e3a56"); g.addColorStop(1, "#061e30");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(140,210,240,0.14)"; ctx.lineWidth = 1;
+  for (let i = 0; i < 18; i++) { ctx.beginPath(); ctx.moveTo(i * 74, 0); ctx.lineTo(i * 74, H); ctx.stroke(); }
+  shadowText("EMBERWING DEBRIEF — every sortie ends one of two ways", W / 2, 34, 26, "#ffd166", "center", 900);
+  const keep = { doused: S.doused, score: S.score, scoops: S.scoops, drops: S.drops, faultsSeen: S.faultsSeen, decisions: S.decisions };
+  S.doused = new Set(Array.from({ length: 96 }, (_, i) => i + 1));
+  S.score = 64200; S.scoops = 31; S.drops = 29; S.faultsSeen = 9; S.decisions = 9;
+  drawEndPanel(true, 24, 62, 606, 596, true);
+  S.doused = new Set(Array.from({ length: 14 }, (_, i) => i + 1));
+  S.score = 5200; S.scoops = 5; S.drops = 4; S.faultsSeen = 3; S.decisions = 2;
+  drawEndPanel(false, 650, 62, 606, 596, true);
+  Object.assign(S, keep);
+  text("Enter — fly again · 11,520 sorties = 60 missions × 24 aircraft × 8 weathers · 36 faults × 3 decisions each", W / 2, 690, 16, "#ffffff", "center", 800);
 }
 function drawHelp() {
   drawFlight();
@@ -730,8 +944,9 @@ function drawHelp() {
     "C cockpit · M archipelago atlas · H hangar, ledger & stamps",
     "P pause · 1/2/3 modes · Enter start/restart",
     "",
-    "336 things to master: 12 islands, 96 zones, 24 aircraft,",
-    "60 missions, 36 landmarks, 8 weathers, 120 rescue stamps.",
+    "11,520 sorties: 60 missions × 24 aircraft × 8 weathers.",
+    "96 zones, 36 landmarks, 120 stamps, 36 faults × 3 decisions.",
+    "Tank weight is physics: full tank = higher stall, slower climb.",
   ];
   lines.forEach((l, i) => text(l, W / 2 - 360, 196 + i * 32, 19, "#eaf6ff", "left", 650));
 }
@@ -741,7 +956,9 @@ function press(key) {
   if (key === "Enter") {
     if (S.screen === "title") resetRun(0);
     else if (S.screen === "win" || S.screen === "loss") resetRun(S.mode);
-  } else if (key === "1" || key === "2" || key === "3") resetRun(Number(key) - 1);
+  } else if (key === "7" || key === "8" || key === "9") decide(Number(key) - 7);
+  else if (key === "t" || key === "T") { S.weather = (S.weather + 1) % 8; S.sortie = (S.mission * 24 + S.planeIdx) * 8 + S.weather + 1; say(`Weather: ${weather().name}, wind ${weather().wind} kt. Sortie ${S.sortie.toLocaleString()} / ${SORTIES.toLocaleString()}.`); }
+  else if (key === "1" || key === "2" || key === "3") resetRun(Number(key) - 1);
   else if (key === "c" || key === "C") { if (S.screen === "flight") S.cockpit = !S.cockpit; }
   else if (key === "m" || key === "M") S.screen = S.screen === "atlas" ? "flight" : "atlas";
   else if (key === "h" || key === "H") S.screen = S.screen === "hangar" ? "flight" : "hangar";
@@ -775,16 +992,23 @@ function setupShot() {
     resetRun(0); preGreen(40); S.doused.add(65); S.doused.add(66); S.doused.add(72); // 43/96, Amber valley west half green
     S.x = 250; S.y = 900; S.heading = -Math.PI / 2 + 0.06; S.alt = 72; S.speed = 168;
     S.tank = plane().tank * 0.66; S.dropping = true; S.keys[" "] = true; S.score = 18450; S.scoops = 6; S.drops = 5;
+    S.faultsSeen = 2; S.decisions = 2; S.climbRate = 18; S.fuelKg = 4100;
+    S.zoneWet.set(71, 0.42); S.zoneWet.set(67, 0.3); S.zoneWet.set(68, 0.18);
     S.popup = "ZONE 43/96 DOUSED ✓"; S.popupT = 99; S.messageT = 0; S.village = 86; S.timeLeft = 318;
     for (let i = 0; i < 130; i++) S.rain.push({ x: W / 2 + (rnd() - 0.5) * plane().dropWidth * 1.8, y: 500 + rnd() * 145, vy: 360, vx: 8, life: 9 });
   } else if (SHOT === "cockpit") {
     resetRun(1); S.doused = new Set(); for (let id = 9; id <= 35; id++) S.doused.add(id); S.weather = 6; S.cockpit = true;
     S.x = 0; S.y = -1250; S.heading = -Math.PI / 2; S.alt = 112; S.speed = 176;
     S.tank = plane().tank * 0.74; S.score = 12900; S.village = 79; S.timeLeft = 402; S.messageT = 0;
+    S.faultsSeen = 4; S.decisions = 3; S.climbRate = 9; S.fuelKg = 2860;
+    S.lastDecision = "Scoop probe bent → Hard skim to straighten";
+    raiseFault(0); S.messageT = 0;
   } else if (SHOT === "atlas") {
     resetRun(0); preGreen(42); S.screen = "atlas"; S.score = 18450; S.x = 120; S.y = 900; S.heading = -0.9;
   } else if (SHOT === "hangar") {
     resetRun(0); preGreen(42); S.screen = "hangar"; S.score = 18450; S.planeIdx = 3; S.mission = 17;
+  } else if (SHOT === "debrief") {
+    resetRun(0); preGreen(42); S.screen = "debrief"; S.score = 18450;
   } else if (SHOT === "win") {
     resetRun(2); preGreen(96); S.screen = "win"; S.won = true; S.score = 64200; S.scoops = 31; S.drops = 29;
   } else if (SHOT === "loss") {
@@ -803,6 +1027,7 @@ function frame(now) {
   if (S.screen === "title") drawTitle();
   else if (S.screen === "atlas") drawAtlas();
   else if (S.screen === "hangar") drawHangar();
+  else if (S.screen === "debrief") drawDebrief();
   else if (S.screen === "win") drawEnd(true);
   else if (S.screen === "loss") drawEnd(false);
   else if (S.screen === "help") drawHelp();
@@ -818,11 +1043,13 @@ requestAnimationFrame(frame);
 
 // Debug / bot surface for playtests (not used by normal play).
 window.__emberwing = {
-  state: S, counts: COUNTS, resetRun,
+  state: S, counts: COUNTS, resetRun, decide, raiseFault, phys,
   step(seconds) { const n = Math.round(seconds * 60); for (let i = 0; i < n; i++) update(1 / 60); return this.summary(); },
   summary() {
     return { screen: S.screen, doused: S.doused.size, tank: Math.round(S.tank), alt: Math.round(S.alt),
       speed: Math.round(S.speed), x: Math.round(S.x), y: Math.round(S.y), score: S.score,
-      scoops: S.scoops, drops: S.drops, won: S.won, lost: S.lost, stamps: stampsEarned() };
+      scoops: S.scoops, drops: S.drops, won: S.won, lost: S.lost, stamps: stampsEarned(),
+      fault: S.fault ? S.fault.name : null, decisions: S.decisions,
+      stallKt: phys().stallKt, grossT: Math.round(phys().grossKg / 100) / 10, sortie: S.sortie };
   },
 };

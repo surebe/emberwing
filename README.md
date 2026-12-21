@@ -15,15 +15,23 @@ green again.
   atoll, desert strip, mangrove, lighthouse rock, farm valley, glacier lake,
   bamboo gorge, sunset bay), each with a runway and a village to protect
 - 96 named fire zones, 24 aircraft, 60 rescue missions, 36 landmarks,
-  8 weather patterns, 120 collectible rescue stamps — 336 countable items,
-  proven on the atlas, hangar, ledger and stamp-album screens
-- Chase view and lit cockpit view, altitude / speed / heading HUD, belly-tank
-  gauge, wind drift, scoop spray and rain-curtain physics
+  8 weather patterns, 120 collectible rescue stamps — and **11,520 sorties**
+  (60 missions × 24 aircraft × 8 selectable weathers), proven on the atlas,
+  hangar, ledger and stamp-album screens
+- **Tank weight is real physics**: a full belly tank raises stall speed,
+  kills climb rate and widens turns — gross weight, stall kt, climb m/s,
+  wing loading, fuel and engine temp are live numbers on every panel
+- **36 in-flight faults** (bent scoop probe, weeping tank door, hot engine,
+  ash in the pitot…), each raising a decision card with 3 numbered choices
+  that move real numbers; annunciator lamps + scoop→rain checklist in cockpit
+- Dense instrument panels everywhere: fire ledger (nearest zones, intensity,
+  distance, wet %), island board (green/8 per island), physics strip
 - 3 modes (Archipelago Rescue / Storm Front / Free Flight), win and loss
   screens with medal tally, pause, help, synthesized engine/rain/chime audio
 
 Controls: arrows/WASD fly · Shift skim-scoop the sea · Space rain curtain ·
-C cockpit · M archipelago atlas · H hangar & ledger · P pause · mouse steers.
+7/8/9 decide a fault card · T change weather · C cockpit · M archipelago
+atlas · H hangar & ledger · P pause · mouse steers.
 
 ## Run it
 
